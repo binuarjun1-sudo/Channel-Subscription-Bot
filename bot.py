@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import uuid
 import imaplib
 import email
 import email.utils
@@ -53,10 +54,10 @@ UNPAID_HOLD_MINUTES = 360
 PROOF_HOLD_MINUTES = 1440
 
 # Renewal / reminder settings
-BONUS_WINDOW_HOURS = 24            # bonus time if they buy again within this many hours after expiry
-DEFAULT_BONUS_PERCENT = 10         # change anytime with /setbonus
-EXPIRY_REMINDER_MINUTES = 60       # reminder this long before expiry
-ABANDON_REMINDER_MINUTES = 30      # reminder if the QR was shown but no payment proof was sent
+BONUS_WINDOW_HOURS = 24
+DEFAULT_BONUS_PERCENT = 10
+EXPIRY_REMINDER_MINUTES = 60
+ABANDON_REMINDER_MINUTES = 30
 
 bot = telebot.TeleBot(BOT_TOKEN)
 client = MongoClient(MONGO_URI)
@@ -72,6 +73,7 @@ broadcasts_col = db['broadcasts']
 broadcast_msgs_col = db['broadcast_msgs']
 expired_col = db['expired_subs']
 coupons_col = db['coupons']
+items_col = db['items']
 
 try:
     broadcasts_col.create_index("created_at", expireAfterSeconds=60 * 60 * 72)
@@ -138,6 +140,16 @@ def parse_duration(text):
     elif unit.startswith("h"):
         n *= 60
     return n if n >= 1 else None
+
+def parse_expiry_input(text):
+    """'0' -> (True, None) no expiry; '12h' / '3d' -> (True, datetime); anything else -> (False, None)."""
+    t = (text or "").strip()
+    if t == "0":
+        return True, None
+    mins = parse_duration(t)
+    if mins and any(ch.isalpha() for ch in t):
+        return True, datetime.now() + timedelta(minutes=mins)
+    return False, None
 
 def price_from_amount(amount_key, fallback=0):
     """₹29.01 (2901 paise) -> 29. Old whole-rupee keys fall back to the given price."""
@@ -291,15 +303,17 @@ def owns_pending(amount_key, user_id):
     entry = pending_payments.get(amount_key)
     return bool(entry and entry.get('user_id') == user_id)
 
-def reserve_amount(price, user_id, user_name, ch_id, mins, coupon=None, orig_price=None):
-    """Reserves price + 0.01 ... price + 0.99 for this buyer and returns it in paise."""
+def reserve_amount(price, user_id, user_name, ch_id, mins, coupon=None, orig_price=None, item_id=None):
+    """Reserves price + 0.01 ... price + 0.99 for this buyer and returns it in paise.
+    For shop items, pass item_id (ch_id=0, mins="0")."""
     base_price = int(price)
     base_paise = base_price * 100
     now = datetime.now()
     with _reserve_lock:
         for amt, d in list(pending_payments.items()):
             if (d.get('user_id') == user_id and d.get('ch_id') == int(ch_id)
-                    and str(d.get('mins')) == str(mins) and int(d.get('price', -1)) == base_price):
+                    and str(d.get('mins')) == str(mins) and int(d.get('price', -1)) == base_price
+                    and d.get('item_id') == item_id):
                 d['last_touch'] = now
                 return amt
 
@@ -325,6 +339,8 @@ def reserve_amount(price, user_id, user_name, ch_id, mins, coupon=None, orig_pri
             return None
 
         pending_payments[chosen] = {
+            "kind": "item" if item_id else "plan",
+            "item_id": item_id,
             "user_id": user_id,
             "user_name": user_name,
             "ch_id": int(ch_id),
@@ -818,11 +834,14 @@ def check_gmail_payments():
                     mail.store(eid, '+FLAGS', '\\Seen')
                 except Exception as e:
                     print(f"[Gmail Check] Could not mark as seen: {e}")
-                auto_approve(
-                    entry['user_id'], entry['ch_id'], int(entry['mins']),
-                    entry.get('photo_file_id'), entry.get('user_name', 'Unknown'), entry['price'],
-                    entry.get('admin_msg_id'), amount_key, entry.get('coupon')
-                )
+                if entry.get('kind') == 'item':
+                    auto_approve_item(entry, amount_key)
+                else:
+                    auto_approve(
+                        entry['user_id'], entry['ch_id'], int(entry['mins']),
+                        entry.get('photo_file_id'), entry.get('user_name', 'Unknown'), entry['price'],
+                        entry.get('admin_msg_id'), amount_key, entry.get('coupon')
+                    )
             else:
                 print(f"[Gmail Check] Amount ₹{fmt_amount(amount_key)} extracted but no matching pending payment")
         mail.logout()
@@ -1017,6 +1036,594 @@ def email_stats(message):
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error checking email stats: {e}")
 
+# =====================================================================
+# --- SHOP ITEMS (PREVIEW + LINK DELIVERED AFTER PAYMENT) ---
+# =====================================================================
+
+def item_is_live(item):
+    if not item or item.get('deleted'):
+        return False
+    exp = item.get('expires_at')
+    return not exp or datetime.now() < exp
+
+def time_left_text(exp):
+    mins = max(1, int((exp - datetime.now()).total_seconds() // 60))
+    return duration_label(mins)
+
+def item_share_link(item_id):
+    return f"https://t.me/{bot.get_me().username}?start=item_{item_id}"
+
+def send_link_message(chat_id, text):
+    """Sends the delivery message with Telegram's content protection (no forwarding/saving)."""
+    try:
+        return bot.send_message(chat_id, text, protect_content=True)
+    except TypeError:
+        return bot.send_message(chat_id, text)
+
+def show_item(chat_id, item_id):
+    """The buyer's page for one item: preview + price + Buy button."""
+    item = items_col.find_one({"_id": item_id})
+    if not item or item.get('deleted'):
+        bot.send_message(chat_id, "❌ This item is not available any more.",
+                         reply_markup=InlineKeyboardMarkup().add(
+                             InlineKeyboardButton("📢 See Channels", callback_data="channellist_back")))
+        return
+    if item.get('expires_at') and datetime.now() >= item['expires_at']:
+        bot.send_message(chat_id,
+            "⌛ This offer has ended.\n\nContact the admin if you'd like to ask about it.",
+            reply_markup=InlineKeyboardMarkup().add(
+                InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")))
+        return
+    owned = payments_col.find_one({"user_id": chat_id, "item_id": item_id})
+    markup = InlineKeyboardMarkup()
+    if owned:
+        markup.add(InlineKeyboardButton("🔗 Get My Link Again", callback_data=f"iget_{item_id}"))
+    else:
+        markup.add(InlineKeyboardButton(f"💳 Buy Now - ₹{item['price']}", callback_data=f"iselect_{item_id}"))
+    markup.add(InlineKeyboardButton("📢 See Channels", callback_data="channellist_back"))
+    markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
+    caption = f"🛍 {item['title'][:700]}\n\n💰 Price: ₹{item['price']}"
+    if item.get('expires_at'):
+        caption += f"\n⏳ Offer ends: {ist_str(item['expires_at'])} ({time_left_text(item['expires_at'])} left)"
+    if owned:
+        caption += "\n\n✅ You already own this item."
+    try:
+        if item.get('ptype') == 'video':
+            bot.send_video(chat_id, item['preview_id'], caption=caption, reply_markup=markup)
+        else:
+            bot.send_photo(chat_id, item['preview_id'], caption=caption, reply_markup=markup)
+    except Exception as e:
+        print(f"[Item] Could not send preview for {item_id}: {e}")
+        bot.send_message(chat_id, caption, reply_markup=markup)
+
+def deliver_item(u_id, item, user_name, price, amount_paise):
+    """Sends the link first; only records the sale if the message really went through."""
+    text = (f"🥳 Payment Verified & Approved!\n\n"
+            f"🛍 {item['title'][:300]}\n\n"
+            f"Here is your link:\n{item['link']}\n\n"
+            f"🔒 This link is for you only — please don't share it.\n"
+            f"You can get it again any time from the item page.")
+    send_link_message(u_id, text)
+    payments_col.insert_one({
+        "user_id": u_id,
+        "user_name": user_name,
+        "channel_id": 0,
+        "mins": 0,
+        "kind": "item",
+        "item_id": item['_id'],
+        "price": int(price),
+        "amount_paise": int(amount_paise) if amount_paise is not None else None,
+        "date": datetime.now().strftime("%Y-%m-%d"),
+        "timestamp": datetime.now()
+    })
+    items_col.update_one({"_id": item['_id']}, {"$inc": {"sold": 1}})
+
+def auto_approve_item(entry, amount_key):
+    u_id = entry['user_id']
+    try:
+        item = items_col.find_one({"_id": entry['item_id']})
+        if not item:
+            raise Exception("item not found")
+        deliver_item(u_id, item, entry.get('user_name', 'Unknown'), entry['price'], amount_key)
+        caption = (f"✅ Auto Verified by Bot (Item)\n\n"
+                   f"User: {entry.get('user_name', 'Unknown')} ({u_id})\n"
+                   f"Item: {item['title'][:100]}\n"
+                   f"Amount: ₹{entry['price']} (paid ₹{fmt_amount(amount_key)})\n\n"
+                   f"No action needed — link already sent.")
+        updated = False
+        if entry.get('admin_msg_id'):
+            try:
+                bot.edit_message_caption(caption, chat_id=ADMIN_ID, message_id=entry['admin_msg_id'])
+                updated = True
+            except Exception as e:
+                print(f"[Auto Approve Item] Could not edit admin message: {e}")
+        if not updated:
+            if entry.get('photo_file_id'):
+                bot.send_photo(ADMIN_ID, entry['photo_file_id'], caption=caption)
+            else:
+                bot.send_message(ADMIN_ID, caption)
+    except Exception as e:
+        bot.send_message(ADMIN_ID, f"❌ Auto delivery error for user {u_id}: {e}\n\nUse the Approve button on their proof to deliver manually.")
+
+# --- ADD ITEM (ADMIN) ---
+
+@bot.message_handler(commands=['additem'], func=is_admin)
+def additem_start(message):
+    msg = bot.send_message(ADMIN_ID,
+        "🛍 Add Item for Sale\n\nStep 1/5: Send the PREVIEW — a photo or a short video that buyers see before paying.\n\nSend /cancel to stop.")
+    bot.register_next_step_handler(msg, item_step_preview)
+
+def item_step_preview(message):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    if message.photo:
+        ptype, fid = 'photo', message.photo[-1].file_id
+    elif message.video:
+        ptype, fid = 'video', message.video.file_id
+    else:
+        msg = bot.send_message(ADMIN_ID, "❌ Please send a photo or a video as the preview (or /cancel).")
+        bot.register_next_step_handler(msg, item_step_preview)
+        return
+    msg = bot.send_message(ADMIN_ID,
+        "Step 2/5: Send the TITLE / description shown under the preview.\n\nExample: Exclusive Video Pack — 20 clips")
+    bot.register_next_step_handler(msg, item_step_title, ptype, fid)
+
+def item_step_title(message, ptype, fid):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    if not text:
+        msg = bot.send_message(ADMIN_ID, "❌ Please send the title as text (or /cancel).")
+        bot.register_next_step_handler(msg, item_step_title, ptype, fid)
+        return
+    msg = bot.send_message(ADMIN_ID, "Step 3/5: Send the PRICE in rupees (numbers only, e.g. 49):")
+    bot.register_next_step_handler(msg, item_step_price, ptype, fid, text[:700])
+
+def item_step_price(message, ptype, fid, title):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    if not text or not text.isdigit() or int(text) < 1:
+        msg = bot.send_message(ADMIN_ID, "❌ Send a valid price (numbers only, e.g. 49), or /cancel:")
+        bot.register_next_step_handler(msg, item_step_price, ptype, fid, title)
+        return
+    msg = bot.send_message(ADMIN_ID,
+        "Step 4/5: Send the LINK buyers get after paying (starts with http:// or https://):")
+    bot.register_next_step_handler(msg, item_step_link, ptype, fid, title, int(text))
+
+def item_step_link(message, ptype, fid, title, price):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    if not text or not re.match(r'^https?://\S+$', text):
+        msg = bot.send_message(ADMIN_ID,
+            "❌ That doesn't look like a link. It must start with http:// or https:// — try again, or /cancel:")
+        bot.register_next_step_handler(msg, item_step_link, ptype, fid, title, price)
+        return
+    msg = bot.send_message(ADMIN_ID,
+        "Step 5/5: How long should this item be on sale?\n\nExamples: 12h, 3d, 7d\nSend 0 for no time limit.")
+    bot.register_next_step_handler(msg, item_step_expiry, ptype, fid, title, price, text)
+
+def item_step_expiry(message, ptype, fid, title, price, link):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    ok, expires_at = parse_expiry_input(text)
+    if not ok:
+        msg = bot.send_message(ADMIN_ID, "❌ Use a unit, like 12h or 3d (or 0 for no limit). Try again, or /cancel:")
+        bot.register_next_step_handler(msg, item_step_expiry, ptype, fid, title, price, link)
+        return
+    item_id = uuid.uuid4().hex[:8]
+    try:
+        items_col.insert_one({
+            "_id": item_id, "title": title, "price": price, "link": link,
+            "ptype": ptype, "preview_id": fid, "expires_at": expires_at,
+            "created_at": datetime.now(), "sold": 0, "deleted": False
+        })
+    except Exception as e:
+        bot.send_message(ADMIN_ID, f"❌ Could not save the item: {e}")
+        return
+    share = item_share_link(item_id)
+    exp_text = ist_str(expires_at) if expires_at else "No time limit"
+    bot.send_message(ADMIN_ID,
+        f"✅ Item created!\n\n"
+        f"Title: {title}\n"
+        f"Price: ₹{price}\n"
+        f"Sale ends: {exp_text}\n\n"
+        f"🔗 Share this link — buyers land straight on the preview with a Buy button (tap to copy):")
+    bot.send_message(ADMIN_ID, f"`{share}`", parse_mode="Markdown")
+    bot.send_message(ADMIN_ID, "👇 This is exactly what buyers will see:")
+    show_item(ADMIN_ID, item_id)
+
+# --- MANAGE ITEMS (ADMIN) ---
+
+def send_items_list():
+    items = list(items_col.find({"deleted": {"$ne": True}}).sort("created_at", -1).limit(20))
+    if not items:
+        bot.send_message(ADMIN_ID, "No items yet. Use /additem to create one.")
+        return
+    markup = InlineKeyboardMarkup()
+    for it in items:
+        dot = "🟢" if item_is_live(it) else "⚫"
+        label = f"{dot} {it['title'][:24]} — ₹{it['price']} ({it.get('sold', 0)} sold)"
+        markup.add(InlineKeyboardButton(label[:60], callback_data=f"itemview_{it['_id']}"))
+    bot.send_message(ADMIN_ID,
+        "🛍 Your Items\n\n🟢 on sale   ⚫ sale ended\n\nTap an item to see its share link or edit it.",
+        reply_markup=markup)
+
+@bot.message_handler(commands=['items'], func=is_admin)
+def items_cmd(message):
+    send_items_list()
+
+@bot.callback_query_handler(func=lambda call: call.data == "itemslist")
+def items_list_cb(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    send_items_list()
+
+def send_item_admin_view(item_id):
+    item = items_col.find_one({"_id": item_id})
+    if not item or item.get('deleted'):
+        bot.send_message(ADMIN_ID, "❌ Item not found.")
+        return
+    status = "🟢 On sale" if item_is_live(item) else "⚫ Sale ended"
+    exp = ist_str(item['expires_at']) if item.get('expires_at') else "No time limit"
+    bot.send_message(ADMIN_ID,
+        f"🛍 {item['title']}\n\n"
+        f"Status: {status}\n"
+        f"Price: ₹{item['price']}\n"
+        f"Sale ends: {exp}\n"
+        f"Sold: {item.get('sold', 0)}\n\n"
+        f"Delivery link: {item['link']}\n\n"
+        f"🔗 Share link (tap to copy) is in the next message:")
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("👁 Preview as Buyer", callback_data=f"itemprev_{item_id}"))
+    markup.add(InlineKeyboardButton("✏️ Change Price", callback_data=f"itemprice_{item_id}"))
+    markup.add(InlineKeyboardButton("⏰ Change / Restart Sale Time", callback_data=f"itemexp_{item_id}"))
+    markup.add(InlineKeyboardButton("🗑 Delete Item", callback_data=f"itemdel_{item_id}"))
+    markup.add(InlineKeyboardButton("🔙 All Items", callback_data="itemslist"))
+    bot.send_message(ADMIN_ID, f"`{item_share_link(item_id)}`", parse_mode="Markdown", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemview_'))
+def item_view_cb(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    send_item_admin_view(call.data.split('_', 1)[1])
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemprev_'))
+def item_preview_cb(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    show_item(ADMIN_ID, call.data.split('_', 1)[1])
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemprice_'))
+def item_price_prompt(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    item = items_col.find_one({"_id": item_id})
+    if not item or item.get('deleted'):
+        bot.send_message(ADMIN_ID, "❌ Item not found.")
+        return
+    msg = bot.send_message(ADMIN_ID, f"Send the new price (numbers only). Current: ₹{item['price']}\n\n/cancel to stop.")
+    bot.register_next_step_handler(msg, item_save_price, item_id)
+
+def item_save_price(message, item_id):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    if not text or not text.isdigit() or int(text) < 1:
+        msg = bot.send_message(ADMIN_ID, "❌ Send a valid price (numbers only), or /cancel:")
+        bot.register_next_step_handler(msg, item_save_price, item_id)
+        return
+    items_col.update_one({"_id": item_id}, {"$set": {"price": int(text)}})
+    bot.send_message(ADMIN_ID, f"✅ Price updated to ₹{int(text)}. New buyers see it right away.")
+    send_item_admin_view(item_id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemexp_'))
+def item_exp_prompt(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    msg = bot.send_message(ADMIN_ID,
+        "How long should the sale run from NOW?\n\nExamples: 12h, 3d, 7d\nSend 0 for no time limit.\n\n/cancel to stop.")
+    bot.register_next_step_handler(msg, item_save_expiry, item_id)
+
+def item_save_expiry(message, item_id):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    ok, expires_at = parse_expiry_input(text)
+    if not ok:
+        msg = bot.send_message(ADMIN_ID, "❌ Use a unit, like 12h or 3d (or 0 for no limit), or /cancel:")
+        bot.register_next_step_handler(msg, item_save_expiry, item_id)
+        return
+    items_col.update_one({"_id": item_id}, {"$set": {"expires_at": expires_at}})
+    bot.send_message(ADMIN_ID,
+        "✅ Sale time updated: " + (f"ends {ist_str(expires_at)}" if expires_at else "no time limit"))
+    send_item_admin_view(item_id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemdel_'))
+def item_delete_ask(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("✅ Yes, Delete", callback_data=f"itemdelyes_{item_id}"))
+    markup.add(InlineKeyboardButton("❌ No", callback_data=f"itemview_{item_id}"))
+    bot.send_message(ADMIN_ID,
+        "Delete this item? Its share link will stop working.\n\n"
+        "People who already paid for it keep their access to the link.",
+        reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemdelyes_'))
+def item_delete_do(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    items_col.update_one({"_id": item_id}, {"$set": {"deleted": True}})
+    bot.send_message(ADMIN_ID, "🗑 Item deleted.")
+
+# --- ITEM PAYMENT FLOW (BUYERS) ---
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('iget_'))
+def item_get_again(call):
+    item_id = call.data.split('_', 1)[1]
+    item = items_col.find_one({"_id": item_id})
+    owned = payments_col.find_one({"user_id": call.from_user.id, "item_id": item_id})
+    if not item or not owned:
+        bot.answer_callback_query(call.id, "No purchase found for this item.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    send_link_message(call.message.chat.id,
+        f"🔗 Your link for {item['title'][:300]}:\n\n{item['link']}\n\n🔒 Please keep it private.")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('iselect_'))
+def item_pay(call):
+    item_id = call.data.split('_', 1)[1]
+    item = items_col.find_one({"_id": item_id})
+    if not item_is_live(item):
+        bot.answer_callback_query(call.id, "Sorry, this offer is no longer available.", show_alert=True)
+        return
+    user_id = call.from_user.id
+    if payments_col.find_one({"user_id": user_id, "item_id": item_id}):
+        bot.answer_callback_query(call.id)
+        show_item(call.message.chat.id, item_id)
+        return
+    price = int(item['price'])
+    unique_amount = reserve_amount(price, user_id, call.from_user.first_name, 0, "0", None, price, item_id)
+    if unique_amount is None:
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id,
+            "⏳ Many payments are in progress right now. Please try again in a minute.")
+        return
+    bot.answer_callback_query(call.id)
+    amt_text = fmt_amount(unique_amount)
+    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=upi://pay?pa={UPI_ID}%26am={amt_text}%26cu=INR"
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("✅ I Have Paid", callback_data=f"ipaid_{item_id}_{unique_amount}"))
+    markup.add(InlineKeyboardButton("🔙 Back", callback_data=f"icancelpay_{item_id}_{unique_amount}"))
+    markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
+    bot.send_photo(call.message.chat.id, qr_url,
+        caption=(f"Item: {item['title'][:200]}\n"
+                 f"Price: ₹{price}\n"
+                 f"UPI ID: {UPI_ID}\n\n"
+                 f"⚠️ Please pay exactly ₹{amt_text} — this unique amount helps us verify your payment automatically. "
+                 f"[ INSTANT BOT VERIFICATION AND DELIVERY ]\n\n"
+                 f"After paying tap 'I Have Paid' below."),
+        reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('icancelpay_'))
+def item_cancel_pay(call):
+    parts = call.data.split('_')
+    item_id = parts[1]
+    unique_amount = int(parts[2])
+    entry = pending_payments.get(unique_amount)
+    if entry and entry.get('user_id') == call.from_user.id and not entry.get('photo_file_id'):
+        pending_payments.pop(unique_amount, None)
+    bot.answer_callback_query(call.id)
+    show_item(call.message.chat.id, item_id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('ipaid_'))
+def item_request_proof(call):
+    parts = call.data.split('_')
+    item_id = parts[1]
+    unique_amount = int(parts[2])
+    user_id = call.from_user.id
+
+    if not owns_pending(unique_amount, user_id):
+        bot.answer_callback_query(call.id)
+        recent = payments_col.find_one({
+            "user_id": user_id,
+            "item_id": item_id,
+            "timestamp": {"$gte": datetime.now() - timedelta(hours=24)}
+        })
+        if recent:
+            bot.send_message(call.message.chat.id, "✅ Your payment was already verified! Check above for your link.")
+            return
+        msg = bot.send_message(call.message.chat.id,
+            "📸 Please send a screenshot of your payment as proof.\n\nThe admin will verify it shortly.")
+        bot.register_next_step_handler(msg, receive_late_item_proof, item_id, unique_amount)
+        return
+
+    pending_payments[unique_amount]['last_touch'] = datetime.now()
+    bot.answer_callback_query(call.id)
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("🔙 Cancel", callback_data=f"icancelpay_{item_id}_{unique_amount}"))
+    msg = bot.send_message(call.message.chat.id,
+        "📸 Please send a screenshot of your payment as proof.\n\n"
+        "The bot will also try to verify automatically via email.",
+        reply_markup=markup)
+    bot.register_next_step_handler(msg, receive_item_proof, unique_amount)
+
+def send_item_proof_to_admin(unique_amount, data):
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("✅ Approve", callback_data=f"iapp_{data['user_id']}_{data['item_id']}_{unique_amount}"))
+    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"irej_{data['user_id']}_{unique_amount}"))
+    item = items_col.find_one({"_id": data['item_id']})
+    title = item['title'][:100] if item else data['item_id']
+    caption = (f"🔔 New Payment Proof — ITEM (auto-check running...)\n\n"
+               f"User: {data['user_name']} ({data['user_id']})\n"
+               f"Item: {title}\n"
+               f"Amount to match: ₹{fmt_amount(unique_amount)} (price ₹{data['price']})\n\n"
+               f"If Gmail confirms it, this message updates automatically. "
+               f"Otherwise verify the screenshot and tap Approve or Reject.")
+    try:
+        sent = bot.send_photo(ADMIN_ID, data['photo_file_id'], caption=caption, reply_markup=markup)
+        return sent.message_id
+    except Exception as e:
+        print(f"[Admin Notify] Failed to send item proof to admin: {e}")
+        return None
+
+def receive_item_proof(message, unique_amount):
+    if unique_amount not in pending_payments:
+        bot.send_message(message.chat.id, "⚠️ This session was cancelled or already verified. Please open the item again.")
+        return
+    if not message.photo:
+        item_id = pending_payments[unique_amount].get('item_id')
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🔙 Cancel", callback_data=f"icancelpay_{item_id}_{unique_amount}"))
+        msg = bot.send_message(message.chat.id,
+            "❌ That doesn't look like a photo. Please send a screenshot image of your payment.",
+            reply_markup=markup)
+        bot.register_next_step_handler(msg, receive_item_proof, unique_amount)
+        return
+    pending_payments[unique_amount]['photo_file_id'] = message.photo[-1].file_id
+    pending_payments[unique_amount]['timestamp'] = datetime.now()
+    bot.send_message(message.chat.id,
+        "⏳ Got your screenshot!\n\n"
+        "The bot is verifying your payment automatically, and the admin has also been notified.\n\n"
+        "✅ If verified → your link arrives within 1 minute.\n"
+        "👨‍💼 If not → admin will approve manually.\n\n"
+        "Either way you're covered ❤️")
+    admin_msg_id = send_item_proof_to_admin(unique_amount, pending_payments[unique_amount])
+    if unique_amount in pending_payments:
+        pending_payments[unique_amount]['admin_msg_id'] = admin_msg_id
+
+def receive_late_item_proof(message, item_id, unique_amount):
+    user = message.from_user
+    if not message.photo:
+        msg = bot.send_message(message.chat.id,
+            "❌ That doesn't look like a photo. Please send a screenshot image of your payment.")
+        bot.register_next_step_handler(msg, receive_late_item_proof, item_id, unique_amount)
+        return
+    item = items_col.find_one({"_id": item_id})
+    title = item['title'][:100] if item else item_id
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("✅ Approve", callback_data=f"iapp_{user.id}_{item_id}_{unique_amount}"))
+    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"irej_{user.id}_{unique_amount}"))
+    caption = (f"🔔 Payment Proof — ITEM (manual check needed)\n\n"
+               f"User: {user.first_name} ({user.id})\n"
+               f"Item: {title}\n"
+               f"Amount asked: ₹{fmt_amount(unique_amount)}\n\n"
+               f"This one is not auto-checked. Verify the screenshot and tap Approve or Reject.")
+    try:
+        bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=caption, reply_markup=markup)
+        bot.send_message(message.chat.id,
+            "⏳ Got your screenshot!\n\nThe admin will verify it shortly and send your link.\n\nEither way you're covered ❤️")
+    except Exception as e:
+        print(f"[Late Item Proof] Failed to notify admin: {e}")
+        bot.send_message(message.chat.id,
+            "⚠️ Something went wrong. Please contact the admin with your screenshot.",
+            reply_markup=InlineKeyboardMarkup().add(
+                InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")))
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('iapp_'))
+def item_approve_now(call):
+    parts = call.data.split('_')
+    u_id, item_id, amount_key = int(parts[1]), parts[2], int(parts[3])
+    pend = pending_payments.get(amount_key)
+    owns = bool(pend and pend.get('user_id') == u_id and pend.get('item_id') == item_id)
+
+    if not owns:
+        recent = payments_col.find_one({
+            "user_id": u_id,
+            "item_id": item_id,
+            "amount_paise": amount_key,
+            "timestamp": {"$gte": datetime.now() - timedelta(hours=24)}
+        })
+        if recent:
+            bot.answer_callback_query(call.id, "Already approved (auto-verified or approved earlier).", show_alert=True)
+            try:
+                bot.edit_message_caption("✅ Already approved earlier.", call.message.chat.id, call.message.message_id)
+            except Exception:
+                pass
+            return
+
+    bot.answer_callback_query(call.id)
+    entry = pending_payments.pop(amount_key, None) if owns else None
+    try:
+        item = items_col.find_one({"_id": item_id})
+        if not item:
+            raise Exception("This item no longer exists")
+        if entry:
+            name = entry.get('user_name', 'Unknown')
+            price = entry.get('price', item['price'])
+        else:
+            user_doc = all_users_col.find_one({"user_id": u_id})
+            name = user_doc.get('name', 'Unknown') if user_doc else 'Unknown'
+            price = item['price']
+        deliver_item(u_id, item, name, price, amount_key)
+        bot.edit_message_caption(
+            f"✅ Manually approved by Admin\nUser: {u_id} | Item: {item['title'][:100]}",
+            call.message.chat.id, call.message.message_id)
+    except Exception as e:
+        if entry:
+            pending_payments[amount_key] = entry
+        bot.send_message(ADMIN_ID, f"❌ Error: {e}")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('irej_'))
+def item_reject_payment(call):
+    parts = call.data.split('_')
+    u_id = int(parts[1])
+    amount_key = int(parts[2])
+    owns = owns_pending(amount_key, u_id)
+
+    if not owns:
+        recent = payments_col.find_one({
+            "user_id": u_id,
+            "amount_paise": amount_key,
+            "timestamp": {"$gte": datetime.now() - timedelta(hours=24)}
+        })
+        if recent:
+            bot.answer_callback_query(call.id, "This payment was already approved.", show_alert=True)
+            try:
+                bot.edit_message_caption("✅ Already approved earlier.", call.message.chat.id, call.message.message_id)
+            except Exception:
+                pass
+            return
+
+    bot.answer_callback_query(call.id)
+    if owns:
+        pending_payments.pop(amount_key, None)
+    try:
+        bot.send_message(u_id,
+            "❌ Your payment could not be verified. Please contact admin if you believe this is a mistake.",
+            reply_markup=InlineKeyboardMarkup().add(
+                InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")))
+    except Exception:
+        pass
+    try:
+        bot.edit_message_caption(f"❌ Rejected by Admin\nUser: {u_id}",
+                                 call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
+
 # --- START HANDLER ---
 
 @bot.message_handler(commands=['start'])
@@ -1055,6 +1662,9 @@ def start_handler(message):
                         pass
             show_channel_list(message.chat.id)
             return
+        elif param.startswith("item_"):
+            show_item(message.chat.id, param[5:])
+            return
         else:
             try:
                 ch_id = int(param)
@@ -1073,6 +1683,8 @@ def start_handler(message):
             "/delete — Delete a Channel\n"
             "/channels — Manage Existing Channels\n"
             "/setdesc — Set Channel Description\n"
+            "/additem — Add an Item for Sale (preview + link)\n"
+            "/items — Manage Items & Share Links\n"
             "/addcoupon — Create a Discount Coupon\n"
             "/coupons — View / Delete Coupons\n"
             "/setbonus — Early-Return Bonus Time\n"
@@ -1115,6 +1727,7 @@ def show_stats(message):
         month_rev_result = list(payments_col.aggregate(month_revenue_pipeline))
         month_revenue = month_rev_result[0]['total'] if month_rev_result else 0
         payments_today = payments_col.count_documents({"date": today})
+        item_sales = payments_col.count_documents({"kind": "item"})
         total_referrals = 0
         for doc in coins_col.find({}):
             total_referrals += len(doc.get("referred_users", []))
@@ -1131,15 +1744,16 @@ def show_stats(message):
             f"→ Total Users: *{total_users}*\n"
             f"→ New Users Today: *{new_today}*\n\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"💰 *Revenue*\n"
+            f"💰 *Revenue* (subscriptions + items)\n"
             f"→ Today: *₹{today_revenue}*\n"
             f"→ This Month: *₹{month_revenue}*\n"
             f"→ All Time: *₹{total_revenue}*\n\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"💳 *Subscriptions*\n"
-            f"→ Active Right Now: *{active_subs}*\n"
+            f"💳 *Sales*\n"
+            f"→ Active Subscriptions: *{active_subs}*\n"
             f"→ Payments Today: *{payments_today}*\n"
-            f"→ Total Payments Ever: *{total_subs_ever}*\n\n"
+            f"→ Total Payments Ever: *{total_subs_ever}*\n"
+            f"→ Item Sales Ever: *{item_sales}*\n\n"
             f"━━━━━━━━━━━━━━━\n"
             f"🎁 *Referral System*\n"
             f"→ Total Referrals: *{total_referrals}*\n"
@@ -1723,15 +2337,11 @@ def coupon_step_expiry(message, code, ctype, value):
     if text and text.startswith('/'):
         bot.send_message(ADMIN_ID, "❌ Cancelled.")
         return
-    if text == "0":
-        expires_at = None
-    else:
-        mins = parse_duration(text)
-        if not mins or not any(ch.isalpha() for ch in (text or "")):
-            msg = bot.send_message(ADMIN_ID, "❌ Use a unit, like 12h or 3d (or 0 for no expiry). Try again, or /cancel:")
-            bot.register_next_step_handler(msg, coupon_step_expiry, code, ctype, value)
-            return
-        expires_at = datetime.now() + timedelta(minutes=mins)
+    ok, expires_at = parse_expiry_input(text)
+    if not ok:
+        msg = bot.send_message(ADMIN_ID, "❌ Use a unit, like 12h or 3d (or 0 for no expiry). Try again, or /cancel:")
+        bot.register_next_step_handler(msg, coupon_step_expiry, code, ctype, value)
+        return
     msg = bot.send_message(ADMIN_ID, "Step 4/4: Maximum total uses? Send a number, or 0 for unlimited.")
     bot.register_next_step_handler(msg, coupon_step_uses, code, ctype, value, expires_at)
 
@@ -1762,6 +2372,7 @@ def coupon_step_uses(message, code, ctype, value, expires_at):
         f"Expires: {coupon_expiry_text(c)}\n"
         f"Max uses: {max_uses if max_uses else 'Unlimited'}\n"
         f"Each person can use it once.\n\n"
+        f"Coupons apply to channel subscriptions (not shop items).\n"
         f"Share the code — buyers tap '🎟 Have a Coupon Code?' on the plans screen.")
 
 @bot.message_handler(commands=['coupons'], func=is_admin)
@@ -1967,7 +2578,7 @@ def back_to_plans(call):
         return
     show_plan_menu(call.message.chat.id, ch_id, ch_data)
 
-# --- PAYMENT FLOW ---
+# --- PAYMENT FLOW (CHANNEL SUBSCRIPTIONS) ---
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('select_'))
 def user_pays(call):
@@ -2152,7 +2763,7 @@ def receive_late_proof(message, ch_id, mins, unique_amount):
             reply_markup=InlineKeyboardMarkup().add(
                 InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")))
 
-# --- MANUAL APPROVAL ---
+# --- MANUAL APPROVAL (CHANNEL SUBSCRIPTIONS) ---
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('app_'))
 def approve_now(call):
@@ -2307,7 +2918,6 @@ def remind_expiring_users():
             users_col.update_one({"_id": u["_id"]}, {"$set": {"reminded": True}})
             left_min = max(1, int((u['expiry'] - now_ts) // 60))
             name = channel_name(u['channel_id'])
-            pct = get_bonus_percent()
             text = (f"⏰ Your subscription ends soon!\n\n"
                     f"Channel: {name}\n"
                     f"Time left: about {duration_label(left_min)}\n\n"
@@ -2332,6 +2942,22 @@ def remind_abandoned_payments():
             if idle < ABANDON_REMINDER_MINUTES * 60:
                 continue
             d['reminded'] = True
+            if d.get('kind') == 'item':
+                item = items_col.find_one({"_id": d.get('item_id')})
+                if not item_is_live(item):
+                    continue
+                text = (f"👋 Still thinking about it?\n\n"
+                        f"You were about to get: {item['title'][:150]} for ₹{d['price']}.\n"
+                        f"Your payment amount ₹{fmt_amount(amount_key)} is still reserved for you.\n\n"
+                        f"✅ Already paid? Tap \"I Have Paid\" and send your screenshot.\n"
+                        f"💳 Haven't paid yet? Tap \"Show QR Again\".\n\n"
+                        f"Need help? Contact the admin anytime.")
+                markup = InlineKeyboardMarkup()
+                markup.add(InlineKeyboardButton("✅ I Have Paid", callback_data=f"ipaid_{d['item_id']}_{amount_key}"))
+                markup.add(InlineKeyboardButton("🔄 Show QR Again", callback_data=f"iselect_{d['item_id']}"))
+                markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
+                bot.send_message(d['user_id'], text, reply_markup=markup)
+                continue
             name = channel_name(d['ch_id'])
             text = (f"👋 Still thinking about it?\n\n"
                     f"You were about to join {name} — {duration_label(d['mins'])} for ₹{d['price']}.\n"
