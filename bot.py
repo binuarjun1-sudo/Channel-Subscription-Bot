@@ -169,15 +169,33 @@ def channel_name(ch_id):
 
 # --- PROCESSED EMAIL HELPERS (PERSISTENT IN MONGODB) ---
 
-def is_email_processed(eid_str):
-    return processed_emails_col.find_one({"_id": eid_str}) is not None
+def is_email_processed(key):
+    return processed_emails_col.find_one({"_id": key}) is not None
 
-def mark_email_processed(eid_str):
+def mark_email_processed(key):
     processed_emails_col.update_one(
-        {"_id": eid_str},
+        {"_id": key},
         {"$set": {"processed_at": datetime.now()}},
         upsert=True
     )
+
+def email_key(msg, uid_str):
+    """Permanent ID for an email: its Message-ID header (falls back to the Gmail UID)."""
+    mid = (msg.get('Message-ID') or '').strip()
+    return mid if mid else f"uid-{uid_str}"
+
+def fetch_message_key(mail, uid_str):
+    """Reads only the Message-ID header of an email (cheap), to look up whether it was already used."""
+    try:
+        typ, data = mail.uid('fetch', uid_str, '(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])')
+        if typ == 'OK' and data and isinstance(data[0], tuple):
+            hdr = email.message_from_bytes(data[0][1])
+            mid = (hdr.get('Message-ID') or '').strip()
+            if mid:
+                return mid
+    except Exception:
+        pass
+    return f"uid-{uid_str}"
 
 def get_email_datetime(msg):
     """Parse the email's Date header into a naive local datetime. Returns None if unavailable."""
@@ -779,22 +797,32 @@ def check_gmail_payments():
     if not pending_payments:
         return
     print(f"[Gmail Check] Started. Pending payments: {[fmt_amount(k) for k in pending_payments.keys()]}")
+    mail = None
     try:
         mail = imaplib.IMAP4_SSL('imap.gmail.com')
         mail.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
         mail.select('inbox')
-        email_ids = []
+        # Gmail UIDs are permanent: deleting emails never changes them
+        uids = set()
         for term in ['payment', 'debited', 'credited', 'UPI', 'received', 'paid']:
-            _, data = mail.search(None, f'(UNSEEN SUBJECT "{term}")')
-            email_ids += data[0].split()
-        email_ids = list(set(email_ids))
-        print(f"[Gmail Check] Found {len(email_ids)} unseen matching emails")
-        for eid in email_ids:
-            eid_str = eid.decode() if isinstance(eid, bytes) else eid
-            if is_email_processed(eid_str):
+            typ, data = mail.uid('search', None, f'(UNSEEN SUBJECT "{term}")')
+            if typ == 'OK' and data and data[0]:
+                uids.update(data[0].split())
+        print(f"[Gmail Check] Found {len(uids)} unseen matching emails")
+        for uid in uids:
+            uid_str = uid.decode() if isinstance(uid, bytes) else str(uid)
+            typ, msg_data = mail.uid('fetch', uid_str, '(BODY.PEEK[])')
+            if typ != 'OK' or not msg_data or not isinstance(msg_data[0], tuple):
                 continue
-            _, msg_data = mail.fetch(eid, '(BODY.PEEK[])')
             msg = email.message_from_bytes(msg_data[0][1])
+            key = email_key(msg, uid_str)
+            if is_email_processed(key):
+                print("[Gmail Check] Email already used for an earlier payment, skipping")
+                try:
+                    mail.uid('store', uid_str, '+FLAGS', '\\Seen')
+                except Exception:
+                    pass
+                continue
             subject = decode_subject(msg)
             body = ""
             if msg.is_multipart():
@@ -813,7 +841,7 @@ def check_gmail_payments():
             amount = extract_amount_from_text(subject + " " + body)
             print(f"[Gmail Check] Email subject: '{subject}' -> extracted amount: {amount}")
             if amount is None:
-                print(f"[Gmail Check] Could not extract amount, skipping this email")
+                print("[Gmail Check] Could not extract amount, skipping this email")
                 continue
             amount_key = to_paise(amount)
             entry_peek = pending_payments.get(amount_key)
@@ -829,9 +857,9 @@ def check_gmail_payments():
                 if entry is None:
                     continue
                 print(f"[Gmail Check] MATCH FOUND for ₹{fmt_amount(amount_key)}, auto-approving")
-                mark_email_processed(eid_str)
+                mark_email_processed(key)
                 try:
-                    mail.store(eid, '+FLAGS', '\\Seen')
+                    mail.uid('store', uid_str, '+FLAGS', '\\Seen')
                 except Exception as e:
                     print(f"[Gmail Check] Could not mark as seen: {e}")
                 if entry.get('kind') == 'item':
@@ -844,10 +872,15 @@ def check_gmail_payments():
                     )
             else:
                 print(f"[Gmail Check] Amount ₹{fmt_amount(amount_key)} extracted but no matching pending payment")
-        mail.logout()
-        print(f"[Gmail Check] Finished successfully")
+        print("[Gmail Check] Finished successfully")
     except Exception as e:
         print(f"Gmail IMAP error: {e}")
+    finally:
+        if mail is not None:
+            try:
+                mail.logout()
+            except Exception:
+                pass
 
 # --- GIVING ACCESS (RENEWALS ADD TIME, EARLY-RETURN BONUS) ---
 
@@ -982,34 +1015,33 @@ def auto_approve(u_id, ch_id, mins, photo_file_id, user_name, price, admin_msg_i
 @bot.message_handler(commands=['emailstats'], func=is_admin)
 def email_stats(message):
     bot.send_message(ADMIN_ID, "🔍 Checking inbox... please wait.")
+    mail = None
     try:
         mail = imaplib.IMAP4_SSL('imap.gmail.com')
         mail.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
         mail.select('inbox')
 
-        _, total_data = mail.search(None, 'ALL')
-        total_count = len(total_data[0].split())
+        typ, total_data = mail.uid('search', None, 'ALL')
+        total_count = len(total_data[0].split()) if typ == 'OK' and total_data and total_data[0] else 0
 
-        _, unseen_data = mail.search(None, 'UNSEEN')
-        unseen_count = len(unseen_data[0].split())
+        typ, unseen_data = mail.uid('search', None, 'UNSEEN')
+        unseen_count = len(unseen_data[0].split()) if typ == 'OK' and unseen_data and unseen_data[0] else 0
 
         term_counts = {}
-        matching_ids = set()
+        matching_uids = set()
         for term in ['payment', 'debited', 'credited', 'UPI', 'received', 'paid']:
-            _, data = mail.search(None, f'(UNSEEN SUBJECT "{term}")')
-            ids = data[0].split()
+            typ, data = mail.uid('search', None, f'(UNSEEN SUBJECT "{term}")')
+            ids = data[0].split() if typ == 'OK' and data and data[0] else []
             term_counts[term] = len(ids)
-            matching_ids.update(ids)
+            matching_uids.update(ids)
 
-        matched_unread_count = len(matching_ids)
+        matched_unread_count = len(matching_uids)
 
         pending_processed_count = 0
-        for eid in matching_ids:
-            eid_str = eid.decode() if isinstance(eid, bytes) else eid
-            if not is_email_processed(eid_str):
+        for uid in matching_uids:
+            uid_str = uid.decode() if isinstance(uid, bytes) else str(uid)
+            if not is_email_processed(fetch_message_key(mail, uid_str)):
                 pending_processed_count += 1
-
-        mail.logout()
 
         total_processed_ever = processed_emails_col.count_documents({})
 
@@ -1035,6 +1067,12 @@ def email_stats(message):
             parse_mode="Markdown")
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error checking email stats: {e}")
+    finally:
+        if mail is not None:
+            try:
+                mail.logout()
+            except Exception:
+                pass
 
 # =====================================================================
 # --- SHOP ITEMS (PREVIEW + LINK DELIVERED AFTER PAYMENT) ---
@@ -2975,6 +3013,14 @@ def remind_abandoned_payments():
 
 # --- STARTUP ---
 if __name__ == '__main__':
+    # One-time cleanup: old records were saved by Gmail position numbers (1, 2, 3...), which shift
+    # when emails are deleted and wrongly blocked new payment emails. Remove them.
+    try:
+        removed_old = processed_emails_col.delete_many({"_id": {"$regex": r"^\d+$"}}).deleted_count
+        if removed_old:
+            print(f"[Startup] Removed {removed_old} old number-based email records")
+    except Exception as e:
+        print(f"[Startup] Could not clean old email records: {e}")
     keep_alive()
     scheduler = BackgroundScheduler()
     scheduler.add_job(kick_expired_users, 'interval', minutes=1)
