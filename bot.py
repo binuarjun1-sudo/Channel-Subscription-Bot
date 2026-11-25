@@ -59,6 +59,9 @@ DEFAULT_BONUS_PERCENT = 10
 EXPIRY_REMINDER_MINUTES = 60
 ABANDON_REMINDER_MINUTES = 30
 
+# Used-email records are cleared automatically after this many days
+EMAIL_RECORD_DAYS = 90
+
 bot = telebot.TeleBot(BOT_TOKEN)
 client = MongoClient(MONGO_URI)
 db = client['sub_management']
@@ -81,6 +84,7 @@ try:
     broadcast_msgs_col.create_index("bid")
     expired_col.create_index("expired_at", expireAfterSeconds=60 * 60 * 72)
     coupons_col.create_index("code", unique=True)
+    processed_emails_col.create_index("processed_at", expireAfterSeconds=60 * 60 * 24 * EMAIL_RECORD_DAYS)
 except Exception as e:
     print(f"[Startup] Could not create indexes: {e}")
 
@@ -126,6 +130,13 @@ def to_paise(amount):
 def ist_str(dt):
     """Server time is UTC; show users Indian time."""
     return (dt + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p") + " IST"
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
 
 def parse_duration(text):
     """'1d' -> 1440, '12h' -> 720, '90' -> 90 (minutes). Returns None if not understood."""
@@ -409,7 +420,7 @@ def _throttle():
         _last_send_time[0] = now
 
 def _send_one(user_id, text, markup):
-    """Sends one message. Returns (status, message_id).
+    """Sends one text message. Returns (status, message_id).
     status is 'ok', 'dead' (blocked/deleted) or 'failed' (temporary)."""
     for attempt in range(3):
         try:
@@ -448,11 +459,47 @@ def _send_one(user_id, text, markup):
             continue
     return "failed", None
 
-def broadcast_to_all(message_text, extra_markup=None, status_msg_id=None, bid=None):
+def _send_item_one(user_id, item, caption, markup):
+    """Sends one item preview (photo or video) with its caption and Buy button."""
+    for attempt in range(3):
+        try:
+            _throttle()
+            if item.get('ptype') == 'video':
+                sent = bot.send_video(user_id, item['preview_id'], caption=caption, reply_markup=markup)
+            else:
+                sent = bot.send_photo(user_id, item['preview_id'], caption=caption, reply_markup=markup)
+            return "ok", sent.message_id
+        except ApiTelegramException as e:
+            code = e.error_code
+            desc = str(e.description).lower()
+            if code == 429:
+                wait = 5
+                try:
+                    wait = int(e.result_json.get('parameters', {}).get('retry_after', 5))
+                except Exception:
+                    pass
+                time.sleep(wait + 1)
+                continue
+            if code == 403:
+                return "dead", None
+            if code == 400 and "chat not found" in desc:
+                return "dead", None
+            return "failed", None
+        except Exception:
+            time.sleep(1)
+            continue
+    return "failed", None
+
+def broadcast_to_all(message_text, extra_markup=None, status_msg_id=None, bid=None, sender=None, exclude_ids=None):
     """Sends to all users in parallel. Removes blocked/deleted users from the list.
     If bid is given, remembers every sent message so it can be unsent later.
+    sender: optional custom send function (user_id, text, markup) -> (status, message_id).
+    exclude_ids: user IDs to skip.
     Returns (delivered, failed, removed)."""
     user_ids = [u['user_id'] for u in all_users_col.find({}, {"user_id": 1})]
+    if exclude_ids:
+        skip = set(exclude_ids)
+        user_ids = [u for u in user_ids if u not in skip]
     total = len(user_ids)
     delivered = 0
     failed = 0
@@ -461,12 +508,13 @@ def broadcast_to_all(message_text, extra_markup=None, status_msg_id=None, bid=No
     done = 0
     last_update = time.time()
     now = datetime.now()
+    send_fn = sender or _send_one
 
     if total == 0:
         return 0, 0, 0
 
     with ThreadPoolExecutor(max_workers=BROADCAST_WORKERS) as executor:
-        futures = {executor.submit(_send_one, uid, message_text, extra_markup): uid for uid in user_ids}
+        futures = {executor.submit(send_fn, uid, message_text, extra_markup): uid for uid in user_ids}
         for future in as_completed(futures):
             uid = futures[future]
             try:
@@ -505,7 +553,8 @@ def broadcast_to_all(message_text, extra_markup=None, status_msg_id=None, bid=No
             print(f"[Broadcast] Could not remove dead users: {e}")
     return delivered, failed, removed
 
-def run_broadcast_job(text, markup, status_msg_id, title, footer="", label="Broadcast", preview=None):
+def run_broadcast_job(text, markup, status_msg_id, title, footer="", label="Broadcast", preview=None,
+                      sender=None, exclude_ids=None):
     """Runs a broadcast in the background so the bot stays responsive."""
     def job():
         try:
@@ -519,7 +568,7 @@ def run_broadcast_job(text, markup, status_msg_id, title, footer="", label="Broa
                 "delivered": 0,
                 "deleted": False
             })
-            delivered, failed, removed = broadcast_to_all(text, markup, status_msg_id, bid)
+            delivered, failed, removed = broadcast_to_all(text, markup, status_msg_id, bid, sender, exclude_ids)
             broadcasts_col.update_one({"_id": bid}, {"$set": {"delivered": delivered}})
             report = (f"{title}\n\n"
                       f"📨 Delivered: *{delivered}*\n"
@@ -1062,7 +1111,7 @@ def email_stats(message):
             f"→ Awaiting a match: *{pending_processed_count}*\n\n"
             f"━━━━━━━━━━━━━━━\n"
             f"✅ *Bot History*\n"
-            f"→ Total Emails Ever Used to Approve: *{total_processed_ever}*\n\n"
+            f"→ Emails Used to Approve (last {EMAIL_RECORD_DAYS} days): *{total_processed_ever}*\n\n"
             f"_This command is read-only — nothing was changed or marked as read._",
             parse_mode="Markdown")
     except Exception as e:
@@ -1073,6 +1122,33 @@ def email_stats(message):
                 mail.logout()
             except Exception:
                 pass
+
+# --- DATABASE STORAGE (READ ONLY) ---
+
+@bot.message_handler(commands=['storage'], func=is_admin)
+def storage_cmd(message):
+    try:
+        stats = db.command("dbstats")
+        total = stats.get('storageSize', 0) + stats.get('indexSize', 0)
+        rows = []
+        for name in db.list_collection_names():
+            try:
+                cs = db.command("collstats", name)
+                size = cs.get('storageSize', 0) + cs.get('totalIndexSize', 0)
+                count = cs.get('count', 0)
+            except Exception:
+                size, count = 0, db[name].estimated_document_count()
+            rows.append((size, name, count))
+        rows.sort(reverse=True)
+        lines = [f"• {name}: {fmt_bytes(size)} ({count} records)" for size, name, count in rows]
+        bot.send_message(ADMIN_ID,
+            f"🗄 Database Storage\n\n"
+            f"Total used: {fmt_bytes(total)}\n\n"
+            + "\n".join(lines) +
+            "\n\nℹ️ Item previews are NOT stored here — only a tiny reference ID. "
+            "The photos and videos live on Telegram's servers.")
+    except Exception as e:
+        bot.send_message(ADMIN_ID, f"❌ Could not read storage info: {e}")
 
 # =====================================================================
 # --- SHOP ITEMS (PREVIEW + LINK DELIVERED AFTER PAYMENT) ---
@@ -1278,6 +1354,10 @@ def item_step_expiry(message, ptype, fid, title, price, link):
     bot.send_message(ADMIN_ID, f"`{share}`", parse_mode="Markdown")
     bot.send_message(ADMIN_ID, "👇 This is exactly what buyers will see:")
     show_item(ADMIN_ID, item_id)
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("📢 Broadcast to All Users", callback_data=f"itembc_{item_id}"))
+    markup.add(InlineKeyboardButton("⏭ Not Now", callback_data="itembcno"))
+    bot.send_message(ADMIN_ID, "Want to announce this item to all users now?", reply_markup=markup)
 
 # --- MANAGE ITEMS (ADMIN) ---
 
@@ -1322,6 +1402,7 @@ def send_item_admin_view(item_id):
         f"Delivery link: {item['link']}\n\n"
         f"🔗 Share link (tap to copy) is in the next message:")
     markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("📢 Broadcast to Users", callback_data=f"itembc_{item_id}"))
     markup.add(InlineKeyboardButton("👁 Preview as Buyer", callback_data=f"itemprev_{item_id}"))
     markup.add(InlineKeyboardButton("✏️ Change Price", callback_data=f"itemprice_{item_id}"))
     markup.add(InlineKeyboardButton("⏰ Change / Restart Sale Time", callback_data=f"itemexp_{item_id}"))
@@ -1342,6 +1423,77 @@ def item_preview_cb(call):
     if call.from_user.id != ADMIN_ID:
         return
     show_item(ADMIN_ID, call.data.split('_', 1)[1])
+
+# --- BROADCAST AN ITEM (ADMIN) ---
+
+def item_audience(item_id):
+    """Returns (set of user IDs who already bought the item, total number of users)."""
+    owners = set(p['user_id'] for p in payments_col.find({"item_id": item_id}, {"user_id": 1}))
+    total = all_users_col.count_documents({})
+    return owners, total
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itembc_'))
+def item_broadcast_ask(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    item = items_col.find_one({"_id": item_id})
+    if not item or item.get('deleted'):
+        bot.send_message(ADMIN_ID, "❌ Item not found.")
+        return
+    if not item_is_live(item):
+        bot.send_message(ADMIN_ID,
+            "⚠️ This item's sale has ended.\n\nUse '⏰ Change / Restart Sale Time' first, then broadcast it.")
+        return
+    owners, total = item_audience(item_id)
+    audience = max(0, total - len(owners))
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("✅ Yes, Send It", callback_data=f"itembcyes_{item_id}"))
+    markup.add(InlineKeyboardButton("❌ Cancel", callback_data="itembcno"))
+    bot.send_message(ADMIN_ID,
+        f"📢 Broadcast this item to users?\n\n"
+        f"🛍 {item['title'][:100]}\n"
+        f"💰 ₹{item['price']}\n\n"
+        f"👥 Goes to about {audience} users ({len(owners)} who already bought it are skipped).\n\n"
+        f"They see the preview with a Buy Now button.",
+        reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itembcyes_'))
+def item_broadcast_go(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    item = items_col.find_one({"_id": item_id})
+    if not item_is_live(item):
+        bot.send_message(ADMIN_ID, "❌ This item is not on sale any more.")
+        return
+    owners, _ = item_audience(item_id)
+    caption = f"🔥 New Item!\n\n🛍 {item['title'][:650]}\n\n💰 Price: ₹{item['price']}"
+    if item.get('expires_at'):
+        caption += f"\n⏳ Offer ends: {ist_str(item['expires_at'])}"
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton(f"💳 Buy Now - ₹{item['price']}", callback_data=f"iselect_{item_id}"))
+    try:
+        bot.edit_message_text("⏳ Broadcasting the item to users...",
+                              call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
+    run_broadcast_job(caption, markup, call.message.message_id,
+                      "✅ *Item Broadcast Complete!*",
+                      label="Item", preview=item['title'],
+                      sender=lambda uid, t, m: _send_item_one(uid, item, t, m),
+                      exclude_ids=owners)
+
+@bot.callback_query_handler(func=lambda call: call.data == "itembcno")
+def item_broadcast_no(call):
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_text("OK, not sent. You can broadcast it any time from /items.",
+                              call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('itemprice_'))
 def item_price_prompt(call):
@@ -1405,7 +1557,8 @@ def item_delete_ask(call):
     markup.add(InlineKeyboardButton("❌ No", callback_data=f"itemview_{item_id}"))
     bot.send_message(ADMIN_ID,
         "Delete this item? Its share link will stop working.\n\n"
-        "People who already paid for it keep their access to the link.",
+        "If nobody bought it, it is removed completely. "
+        "If people already paid, it is only hidden so they can still get their link.",
         reply_markup=markup)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('itemdelyes_'))
@@ -1414,8 +1567,13 @@ def item_delete_do(call):
     if call.from_user.id != ADMIN_ID:
         return
     item_id = call.data.split('_', 1)[1]
-    items_col.update_one({"_id": item_id}, {"$set": {"deleted": True}})
-    bot.send_message(ADMIN_ID, "🗑 Item deleted.")
+    has_buyers = payments_col.count_documents({"item_id": item_id}, limit=1) > 0
+    if has_buyers:
+        items_col.update_one({"_id": item_id}, {"$set": {"deleted": True}})
+        bot.send_message(ADMIN_ID, "🗑 Item deleted (hidden — past buyers can still get their link).")
+    else:
+        items_col.delete_one({"_id": item_id})
+        bot.send_message(ADMIN_ID, "🗑 Item deleted completely.")
 
 # --- ITEM PAYMENT FLOW (BUYERS) ---
 
@@ -1722,11 +1880,12 @@ def start_handler(message):
             "/channels — Manage Existing Channels\n"
             "/setdesc — Set Channel Description\n"
             "/additem — Add an Item for Sale (preview + link)\n"
-            "/items — Manage Items & Share Links\n"
+            "/items — Manage Items, Share Links & Broadcast\n"
             "/addcoupon — Create a Discount Coupon\n"
             "/coupons — View / Delete Coupons\n"
             "/setbonus — Early-Return Bonus Time\n"
             "/stats — View Full Bot Statistics\n"
+            "/storage — View Database Storage Usage\n"
             "/setcoin — Change Coin Value\n"
             "/broadcast — Broadcast Message to All Users\n"
             "/unsend — Delete a Recent Broadcast from Users' Chats\n"
