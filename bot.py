@@ -45,6 +45,9 @@ DEFAULT_MINUTES_PER_COIN = 2
 BROADCAST_WORKERS = 20
 BROADCAST_MAX_PER_SECOND = 25
 
+# Photo/video broadcasts: Telegram allows 1024 characters in a caption (a short header is added)
+BROADCAST_CAPTION_LIMIT = 950
+
 # Unsend settings (Telegram only lets bots delete messages for about 48 hours)
 UNSEND_WINDOW_HOURS = 47
 
@@ -177,6 +180,64 @@ def price_from_amount(amount_key, fallback=0):
 def channel_name(ch_id):
     ch = channels_col.find_one({"channel_id": ch_id})
     return ch['name'] if ch else "the channel"
+
+# --- ITEM DELIVERY HELPERS (LINK OR FILE) ---
+
+def parse_delivery(message):
+    """Reads what the admin sent as an item's delivery: a link, or an uploaded file.
+    Returns a dict of fields to save, or None if it isn't understood."""
+    text = _text_or_none(message)
+    if text and re.match(r'^https?://\S+$', text):
+        return {"dtype": "link", "link": text, "file_kind": None, "file_id": None,
+                "file_name": None, "file_size": None}
+    obj, kind = None, None
+    if message.document:
+        obj, kind = message.document, 'document'
+    elif message.video:
+        obj, kind = message.video, 'video'
+    elif message.audio:
+        obj, kind = message.audio, 'audio'
+    if obj is not None:
+        default_name = "video" if kind == 'video' else ("audio" if kind == 'audio' else "file")
+        return {"dtype": "file", "link": None, "file_kind": kind, "file_id": obj.file_id,
+                "file_name": getattr(obj, 'file_name', None) or default_name,
+                "file_size": getattr(obj, 'file_size', None) or 0}
+    return None
+
+def delivery_text(item):
+    if item.get('dtype') == 'file':
+        return f"📎 File: {item.get('file_name') or 'file'} ({fmt_bytes(item.get('file_size') or 0)})"
+    return f"🔗 Link: {item.get('link')}"
+
+def item_protect(item):
+    """Protect content (no forwarding/saving). Links default ON, files default OFF
+    (protection can make a zip hard to open outside Telegram)."""
+    p = item.get('protect')
+    if p is not None:
+        return bool(p)
+    return item.get('dtype') != 'file'
+
+def send_link_message(chat_id, text, protect=True):
+    """Sends the delivery message, optionally with Telegram's content protection."""
+    try:
+        return bot.send_message(chat_id, text, protect_content=protect)
+    except TypeError:
+        return bot.send_message(chat_id, text)
+
+def send_item_file(chat_id, item, caption):
+    """Sends an item's file (zip / document / video / audio) straight from Telegram's servers."""
+    kind = item.get('file_kind') or 'document'
+    fid = item['file_id']
+    if kind == 'video':
+        fn = bot.send_video
+    elif kind == 'audio':
+        fn = bot.send_audio
+    else:
+        fn = bot.send_document
+    try:
+        return fn(chat_id, fid, caption=caption, protect_content=item_protect(item))
+    except TypeError:
+        return fn(chat_id, fid, caption=caption)
 
 # --- PROCESSED EMAIL HELPERS (PERSISTENT IN MONGODB) ---
 
@@ -468,6 +529,42 @@ def _send_item_one(user_id, item, caption, markup):
                 sent = bot.send_video(user_id, item['preview_id'], caption=caption, reply_markup=markup)
             else:
                 sent = bot.send_photo(user_id, item['preview_id'], caption=caption, reply_markup=markup)
+            return "ok", sent.message_id
+        except ApiTelegramException as e:
+            code = e.error_code
+            desc = str(e.description).lower()
+            if code == 429:
+                wait = 5
+                try:
+                    wait = int(e.result_json.get('parameters', {}).get('retry_after', 5))
+                except Exception:
+                    pass
+                time.sleep(wait + 1)
+                continue
+            if code == 403:
+                return "dead", None
+            if code == 400 and "chat not found" in desc:
+                return "dead", None
+            return "failed", None
+        except Exception:
+            time.sleep(1)
+            continue
+    return "failed", None
+
+def _send_media_one(user_id, kind, file_id, caption, markup):
+    """Sends one photo/video broadcast with its caption. Returns (status, message_id)."""
+    for attempt in range(3):
+        try:
+            _throttle()
+            fn = bot.send_video if kind == 'video' else bot.send_photo
+            try:
+                sent = fn(user_id, file_id, caption=caption or None, reply_markup=markup, parse_mode="Markdown")
+            except ApiTelegramException as e:
+                if e.error_code == 400 and "parse" in str(e.description).lower():
+                    # Formatting problem in the caption: send it as plain text instead
+                    sent = fn(user_id, file_id, caption=caption or None, reply_markup=markup)
+                else:
+                    raise
             return "ok", sent.message_id
         except ApiTelegramException as e:
             code = e.error_code
@@ -1145,13 +1242,13 @@ def storage_cmd(message):
             f"🗄 Database Storage\n\n"
             f"Total used: {fmt_bytes(total)}\n\n"
             + "\n".join(lines) +
-            "\n\nℹ️ Item previews are NOT stored here — only a tiny reference ID. "
-            "The photos and videos live on Telegram's servers.")
+            "\n\nℹ️ Item previews and files are NOT stored here — only tiny reference IDs. "
+            "The photos, videos and files live on Telegram's servers.")
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Could not read storage info: {e}")
 
 # =====================================================================
-# --- SHOP ITEMS (PREVIEW + LINK DELIVERED AFTER PAYMENT) ---
+# --- SHOP ITEMS (PREVIEW + LINK OR FILE DELIVERED AFTER PAYMENT) ---
 # =====================================================================
 
 def item_is_live(item):
@@ -1166,13 +1263,6 @@ def time_left_text(exp):
 
 def item_share_link(item_id):
     return f"https://t.me/{bot.get_me().username}?start=item_{item_id}"
-
-def send_link_message(chat_id, text):
-    """Sends the delivery message with Telegram's content protection (no forwarding/saving)."""
-    try:
-        return bot.send_message(chat_id, text, protect_content=True)
-    except TypeError:
-        return bot.send_message(chat_id, text)
 
 def show_item(chat_id, item_id):
     """The buyer's page for one item: preview + price + Buy button."""
@@ -1191,7 +1281,8 @@ def show_item(chat_id, item_id):
     owned = payments_col.find_one({"user_id": chat_id, "item_id": item_id})
     markup = InlineKeyboardMarkup()
     if owned:
-        markup.add(InlineKeyboardButton("🔗 Get My Link Again", callback_data=f"iget_{item_id}"))
+        again = "📎 Get My File Again" if item.get('dtype') == 'file' else "🔗 Get My Link Again"
+        markup.add(InlineKeyboardButton(again, callback_data=f"iget_{item_id}"))
     else:
         markup.add(InlineKeyboardButton(f"💳 Buy Now - ₹{item['price']}", callback_data=f"iselect_{item_id}"))
     markup.add(InlineKeyboardButton("📢 See Channels", callback_data="channellist_back"))
@@ -1211,13 +1302,21 @@ def show_item(chat_id, item_id):
         bot.send_message(chat_id, caption, reply_markup=markup)
 
 def deliver_item(u_id, item, user_name, price, amount_paise):
-    """Sends the link first; only records the sale if the message really went through."""
-    text = (f"🥳 Payment Verified & Approved!\n\n"
-            f"🛍 {item['title'][:300]}\n\n"
-            f"Here is your link:\n{item['link']}\n\n"
-            f"🔒 This link is for you only — please don't share it.\n"
-            f"You can get it again any time from the item page.")
-    send_link_message(u_id, text)
+    """Sends the link or file first; only records the sale if it really went through."""
+    title = item['title'][:300]
+    if item.get('dtype') == 'file':
+        caption = (f"🥳 Payment Verified & Approved!\n\n"
+                   f"🛍 {title}\n\n"
+                   f"🔒 This file is for you only — please don't share it.\n"
+                   f"You can get it again any time from the item page.")
+        send_item_file(u_id, item, caption)
+    else:
+        text = (f"🥳 Payment Verified & Approved!\n\n"
+                f"🛍 {title}\n\n"
+                f"Here is your link:\n{item['link']}\n\n"
+                f"🔒 This link is for you only — please don't share it.\n"
+                f"You can get it again any time from the item page.")
+        send_link_message(u_id, text, protect=item_protect(item))
     payments_col.insert_one({
         "user_id": u_id,
         "user_name": user_name,
@@ -1243,7 +1342,7 @@ def auto_approve_item(entry, amount_key):
                    f"User: {entry.get('user_name', 'Unknown')} ({u_id})\n"
                    f"Item: {item['title'][:100]}\n"
                    f"Amount: ₹{entry['price']} (paid ₹{fmt_amount(amount_key)})\n\n"
-                   f"No action needed — link already sent.")
+                   f"No action needed — {'file' if item.get('dtype') == 'file' else 'link'} already sent.")
         updated = False
         if entry.get('admin_msg_id'):
             try:
@@ -1306,24 +1405,30 @@ def item_step_price(message, ptype, fid, title):
         bot.register_next_step_handler(msg, item_step_price, ptype, fid, title)
         return
     msg = bot.send_message(ADMIN_ID,
-        "Step 4/5: Send the LINK buyers get after paying (starts with http:// or https://):")
-    bot.register_next_step_handler(msg, item_step_link, ptype, fid, title, int(text))
+        "Step 4/5: Send what buyers get after paying:\n\n"
+        "🔗 a LINK (starts with http:// or https://)\n"
+        "📎 or upload a FILE (zip, document, video or audio)\n\n"
+        "You can switch between link and file later from /items.")
+    bot.register_next_step_handler(msg, item_step_delivery, ptype, fid, title, int(text))
 
-def item_step_link(message, ptype, fid, title, price):
+def item_step_delivery(message, ptype, fid, title, price):
     text = _text_or_none(message)
     if text and text.startswith('/'):
         bot.send_message(ADMIN_ID, "❌ Cancelled.")
         return
-    if not text or not re.match(r'^https?://\S+$', text):
+    delivery = parse_delivery(message)
+    if delivery is None:
         msg = bot.send_message(ADMIN_ID,
-            "❌ That doesn't look like a link. It must start with http:// or https:// — try again, or /cancel:")
-        bot.register_next_step_handler(msg, item_step_link, ptype, fid, title, price)
+            "❌ I couldn't read that. Send a link (http:// or https://) or upload a file "
+            "(zip/document, video or audio). Photos aren't accepted here — send the picture as a File "
+            "(document) to keep full quality. Try again, or /cancel:")
+        bot.register_next_step_handler(msg, item_step_delivery, ptype, fid, title, price)
         return
     msg = bot.send_message(ADMIN_ID,
         "Step 5/5: How long should this item be on sale?\n\nExamples: 12h, 3d, 7d\nSend 0 for no time limit.")
-    bot.register_next_step_handler(msg, item_step_expiry, ptype, fid, title, price, text)
+    bot.register_next_step_handler(msg, item_step_expiry, ptype, fid, title, price, delivery)
 
-def item_step_expiry(message, ptype, fid, title, price, link):
+def item_step_expiry(message, ptype, fid, title, price, delivery):
     text = _text_or_none(message)
     if text and text.startswith('/'):
         bot.send_message(ADMIN_ID, "❌ Cancelled.")
@@ -1331,15 +1436,17 @@ def item_step_expiry(message, ptype, fid, title, price, link):
     ok, expires_at = parse_expiry_input(text)
     if not ok:
         msg = bot.send_message(ADMIN_ID, "❌ Use a unit, like 12h or 3d (or 0 for no limit). Try again, or /cancel:")
-        bot.register_next_step_handler(msg, item_step_expiry, ptype, fid, title, price, link)
+        bot.register_next_step_handler(msg, item_step_expiry, ptype, fid, title, price, delivery)
         return
     item_id = uuid.uuid4().hex[:8]
+    doc = {
+        "_id": item_id, "title": title, "price": price,
+        "ptype": ptype, "preview_id": fid, "expires_at": expires_at,
+        "created_at": datetime.now(), "sold": 0, "deleted": False
+    }
+    doc.update(delivery)
     try:
-        items_col.insert_one({
-            "_id": item_id, "title": title, "price": price, "link": link,
-            "ptype": ptype, "preview_id": fid, "expires_at": expires_at,
-            "created_at": datetime.now(), "sold": 0, "deleted": False
-        })
+        items_col.insert_one(doc)
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Could not save the item: {e}")
         return
@@ -1349,6 +1456,7 @@ def item_step_expiry(message, ptype, fid, title, price, link):
         f"✅ Item created!\n\n"
         f"Title: {title}\n"
         f"Price: ₹{price}\n"
+        f"Delivery: {delivery_text(doc)}\n"
         f"Sale ends: {exp_text}\n\n"
         f"🔗 Share this link — buyers land straight on the preview with a Buy button (tap to copy):")
     bot.send_message(ADMIN_ID, f"`{share}`", parse_mode="Markdown")
@@ -1369,10 +1477,11 @@ def send_items_list():
     markup = InlineKeyboardMarkup()
     for it in items:
         dot = "🟢" if item_is_live(it) else "⚫"
-        label = f"{dot} {it['title'][:24]} — ₹{it['price']} ({it.get('sold', 0)} sold)"
+        icon = "📎" if it.get('dtype') == 'file' else "🔗"
+        label = f"{dot} {icon} {it['title'][:22]} — ₹{it['price']} ({it.get('sold', 0)} sold)"
         markup.add(InlineKeyboardButton(label[:60], callback_data=f"itemview_{it['_id']}"))
     bot.send_message(ADMIN_ID,
-        "🛍 Your Items\n\n🟢 on sale   ⚫ sale ended\n\nTap an item to see its share link or edit it.",
+        "🛍 Your Items\n\n🟢 on sale   ⚫ sale ended   🔗 link   📎 file\n\nTap an item to see its share link or edit it.",
         reply_markup=markup)
 
 @bot.message_handler(commands=['items'], func=is_admin)
@@ -1393,17 +1502,22 @@ def send_item_admin_view(item_id):
         return
     status = "🟢 On sale" if item_is_live(item) else "⚫ Sale ended"
     exp = ist_str(item['expires_at']) if item.get('expires_at') else "No time limit"
+    protected = item_protect(item)
     bot.send_message(ADMIN_ID,
         f"🛍 {item['title']}\n\n"
         f"Status: {status}\n"
         f"Price: ₹{item['price']}\n"
         f"Sale ends: {exp}\n"
         f"Sold: {item.get('sold', 0)}\n\n"
-        f"Delivery link: {item['link']}\n\n"
+        f"Delivery: {delivery_text(item)}\n"
+        f"Protection: {'🔒 ON (no forwarding/saving)' if protected else '🔓 OFF'}\n\n"
         f"🔗 Share link (tap to copy) is in the next message:")
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("📢 Broadcast to Users", callback_data=f"itembc_{item_id}"))
     markup.add(InlineKeyboardButton("👁 Preview as Buyer", callback_data=f"itemprev_{item_id}"))
+    markup.add(InlineKeyboardButton("🔄 Change Delivery (link / file)", callback_data=f"itemdeliv_{item_id}"))
+    markup.add(InlineKeyboardButton("🔓 Turn Protection OFF" if protected else "🔒 Turn Protection ON",
+                                    callback_data=f"itemprot_{item_id}"))
     markup.add(InlineKeyboardButton("✏️ Change Price", callback_data=f"itemprice_{item_id}"))
     markup.add(InlineKeyboardButton("⏰ Change / Restart Sale Time", callback_data=f"itemexp_{item_id}"))
     markup.add(InlineKeyboardButton("🗑 Delete Item", callback_data=f"itemdel_{item_id}"))
@@ -1423,6 +1537,63 @@ def item_preview_cb(call):
     if call.from_user.id != ADMIN_ID:
         return
     show_item(ADMIN_ID, call.data.split('_', 1)[1])
+
+# --- CHANGE DELIVERY / PROTECTION (ADMIN) ---
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemdeliv_'))
+def item_delivery_prompt(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    item = items_col.find_one({"_id": item_id})
+    if not item or item.get('deleted'):
+        bot.send_message(ADMIN_ID, "❌ Item not found.")
+        return
+    msg = bot.send_message(ADMIN_ID,
+        f"Current delivery: {delivery_text(item)}\n\n"
+        f"Send the NEW delivery:\n"
+        f"🔗 a LINK (http:// or https://)\n"
+        f"📎 or upload a FILE (zip, document, video or audio)\n\n"
+        f"Past buyers will get the new one when they tap \"Get it again\".\n\n/cancel to stop.")
+    bot.register_next_step_handler(msg, item_save_delivery, item_id)
+
+def item_save_delivery(message, item_id):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    delivery = parse_delivery(message)
+    if delivery is None:
+        msg = bot.send_message(ADMIN_ID,
+            "❌ I couldn't read that. Send a link (http:// or https://) or upload a file "
+            "(zip/document, video or audio), or /cancel:")
+        bot.register_next_step_handler(msg, item_save_delivery, item_id)
+        return
+    items_col.update_one({"_id": item_id}, {"$set": delivery})
+    item = items_col.find_one({"_id": item_id})
+    bot.send_message(ADMIN_ID, f"✅ Delivery updated.\n\n{delivery_text(item)}")
+    send_item_admin_view(item_id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('itemprot_'))
+def item_toggle_protect(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
+    item_id = call.data.split('_', 1)[1]
+    item = items_col.find_one({"_id": item_id})
+    if not item or item.get('deleted'):
+        bot.send_message(ADMIN_ID, "❌ Item not found.")
+        return
+    new_value = not item_protect(item)
+    items_col.update_one({"_id": item_id}, {"$set": {"protect": new_value}})
+    if new_value:
+        bot.send_message(ADMIN_ID,
+            "🔒 Protection ON — buyers can't forward or save the message.\n\n"
+            "⚠️ For zip files, test with a second account that the buyer can still open and extract it.")
+    else:
+        bot.send_message(ADMIN_ID, "🔓 Protection OFF — buyers can forward and save the message.")
+    send_item_admin_view(item_id)
 
 # --- BROADCAST AN ITEM (ADMIN) ---
 
@@ -1558,7 +1729,7 @@ def item_delete_ask(call):
     bot.send_message(ADMIN_ID,
         "Delete this item? Its share link will stop working.\n\n"
         "If nobody bought it, it is removed completely. "
-        "If people already paid, it is only hidden so they can still get their link.",
+        "If people already paid, it is only hidden so they can still get their link or file.",
         reply_markup=markup)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('itemdelyes_'))
@@ -1570,7 +1741,7 @@ def item_delete_do(call):
     has_buyers = payments_col.count_documents({"item_id": item_id}, limit=1) > 0
     if has_buyers:
         items_col.update_one({"_id": item_id}, {"$set": {"deleted": True}})
-        bot.send_message(ADMIN_ID, "🗑 Item deleted (hidden — past buyers can still get their link).")
+        bot.send_message(ADMIN_ID, "🗑 Item deleted (hidden — past buyers can still get what they paid for).")
     else:
         items_col.delete_one({"_id": item_id})
         bot.send_message(ADMIN_ID, "🗑 Item deleted completely.")
@@ -1586,8 +1757,20 @@ def item_get_again(call):
         bot.answer_callback_query(call.id, "No purchase found for this item.", show_alert=True)
         return
     bot.answer_callback_query(call.id)
-    send_link_message(call.message.chat.id,
-        f"🔗 Your link for {item['title'][:300]}:\n\n{item['link']}\n\n🔒 Please keep it private.")
+    try:
+        if item.get('dtype') == 'file':
+            send_item_file(call.message.chat.id, item,
+                           f"📎 Your file for {item['title'][:300]}\n\n🔒 Please keep it private.")
+        else:
+            send_link_message(call.message.chat.id,
+                f"🔗 Your link for {item['title'][:300]}:\n\n{item['link']}\n\n🔒 Please keep it private.",
+                protect=item_protect(item))
+    except Exception as e:
+        print(f"[Item] Could not resend item {item_id}: {e}")
+        bot.send_message(call.message.chat.id,
+            "⚠️ Something went wrong. Please contact the admin.",
+            reply_markup=InlineKeyboardMarkup().add(
+                InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")))
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('iselect_'))
 def item_pay(call):
@@ -1650,7 +1833,7 @@ def item_request_proof(call):
             "timestamp": {"$gte": datetime.now() - timedelta(hours=24)}
         })
         if recent:
-            bot.send_message(call.message.chat.id, "✅ Your payment was already verified! Check above for your link.")
+            bot.send_message(call.message.chat.id, "✅ Your payment was already verified! Check above for your item.")
             return
         msg = bot.send_message(call.message.chat.id,
             "📸 Please send a screenshot of your payment as proof.\n\nThe admin will verify it shortly.")
@@ -1704,7 +1887,7 @@ def receive_item_proof(message, unique_amount):
     bot.send_message(message.chat.id,
         "⏳ Got your screenshot!\n\n"
         "The bot is verifying your payment automatically, and the admin has also been notified.\n\n"
-        "✅ If verified → your link arrives within 1 minute.\n"
+        "✅ If verified → your item arrives within 1 minute.\n"
         "👨‍💼 If not → admin will approve manually.\n\n"
         "Either way you're covered ❤️")
     admin_msg_id = send_item_proof_to_admin(unique_amount, pending_payments[unique_amount])
@@ -1731,7 +1914,7 @@ def receive_late_item_proof(message, item_id, unique_amount):
     try:
         bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=caption, reply_markup=markup)
         bot.send_message(message.chat.id,
-            "⏳ Got your screenshot!\n\nThe admin will verify it shortly and send your link.\n\nEither way you're covered ❤️")
+            "⏳ Got your screenshot!\n\nThe admin will verify it shortly and send your item.\n\nEither way you're covered ❤️")
     except Exception as e:
         print(f"[Late Item Proof] Failed to notify admin: {e}")
         bot.send_message(message.chat.id,
@@ -1879,7 +2062,7 @@ def start_handler(message):
             "/delete — Delete a Channel\n"
             "/channels — Manage Existing Channels\n"
             "/setdesc — Set Channel Description\n"
-            "/additem — Add an Item for Sale (preview + link)\n"
+            "/additem — Add an Item for Sale (preview + link or file)\n"
             "/items — Manage Items, Share Links & Broadcast\n"
             "/addcoupon — Create a Discount Coupon\n"
             "/coupons — View / Delete Coupons\n"
@@ -1887,7 +2070,7 @@ def start_handler(message):
             "/stats — View Full Bot Statistics\n"
             "/storage — View Database Storage Usage\n"
             "/setcoin — Change Coin Value\n"
-            "/broadcast — Broadcast Message to All Users\n"
+            "/broadcast — Broadcast Text, Photo or Video to All Users\n"
             "/unsend — Delete a Recent Broadcast from Users' Chats\n"
             "/pause — Pause Bot & Notify Users\n"
             "/resume — Resume Bot & Notify Users\n"
@@ -2021,42 +2204,88 @@ def save_bonus(message):
             f"Example: someone buying 1 Day within {BONUS_WINDOW_HOURS} hours after expiry gets "
             f"{duration_label(max(1, int(1440 * int(text) / 100)))} extra free.")
 
-# --- BROADCAST ---
+# --- BROADCAST (TEXT, PHOTO OR VIDEO) ---
+
+def build_media_caption(body):
+    return "📢 *Message from Admin*" + (f"\n\n{body}" if body else "")
+
+def preview_media_to_admin(kind, file_id, caption):
+    """Shows the admin exactly what users will receive."""
+    fn = bot.send_video if kind == 'video' else bot.send_photo
+    try:
+        fn(ADMIN_ID, file_id, caption=caption, parse_mode="Markdown")
+    except ApiTelegramException as e:
+        if e.error_code == 400 and "parse" in str(e.description).lower():
+            fn(ADMIN_ID, file_id, caption=caption)
+        else:
+            raise
 
 @bot.message_handler(commands=['broadcast'], func=is_admin)
 def broadcast_start(message):
     msg = bot.send_message(ADMIN_ID,
         "📢 *Broadcast Message*\n\n"
-        "Send the message you want to broadcast to all users.\n\n"
-        "You can use:\n"
-        "→ *bold* for bold text\n"
-        "→ _italic_ for italic\n"
-        "→ Emojis for engagement 🔥\n\n"
-        "Type your message now:",
+        "Send what you want to broadcast to all users:\n\n"
+        "→ Text\n"
+        "→ A photo with a caption\n"
+        "→ A video with a caption\n\n"
+        "You can type *bold* and _italic_ yourself, and add emojis 🔥\n"
+        f"Photo/video captions can be up to {BROADCAST_CAPTION_LIMIT} characters.\n\n"
+        "Send it now (or /cancel):",
         parse_mode="Markdown")
     bot.register_next_step_handler(msg, confirm_broadcast)
 
 def confirm_broadcast(message):
-    broadcast_text = message.text.strip()
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Broadcast cancelled.")
+        return
+    kind, file_id, body = 'text', None, text
+    if message.photo:
+        kind, file_id, body = 'photo', message.photo[-1].file_id, (message.caption or '').strip()
+    elif message.video:
+        kind, file_id, body = 'video', message.video.file_id, (message.caption or '').strip()
+    elif not text:
+        msg = bot.send_message(ADMIN_ID, "❌ Please send text, or a photo / video (with a caption). Or /cancel:")
+        bot.register_next_step_handler(msg, confirm_broadcast)
+        return
+    limit = 3800 if kind == 'text' else BROADCAST_CAPTION_LIMIT
+    if len(body) > limit:
+        msg = bot.send_message(ADMIN_ID,
+            f"❌ That's {len(body)} characters — the maximum for this type is {limit}. "
+            f"Please shorten it and send again (or /cancel):")
+        bot.register_next_step_handler(msg, confirm_broadcast)
+        return
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("✅ Yes Send It", callback_data="confirmbc_yes"))
     markup.add(InlineKeyboardButton("❌ Cancel", callback_data="confirmbc_no"))
     bot_state_col.update_one(
         {"_id": "pending_broadcast"},
-        {"$set": {"message": broadcast_text}},
+        {"$set": {"kind": kind, "file_id": file_id, "message": body}},
         upsert=True
     )
-    bot.send_message(ADMIN_ID,
-        f"📢 *Preview of your broadcast:*\n\n"
-        f"{broadcast_text}\n\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"Send this to all users?",
-        reply_markup=markup, parse_mode="Markdown")
+    if kind == 'text':
+        bot.send_message(ADMIN_ID,
+            f"📢 *Preview of your broadcast:*\n\n"
+            f"{body}\n\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"Send this to all users?",
+            reply_markup=markup, parse_mode="Markdown")
+    else:
+        try:
+            preview_media_to_admin(kind, file_id, build_media_caption(body))
+        except Exception as e:
+            bot.send_message(ADMIN_ID, f"❌ I couldn't preview that {kind}: {e}\n\nPlease try /broadcast again.")
+            return
+        bot.send_message(ADMIN_ID,
+            "👆 This is exactly what users will receive.\n\nSend it to all users?",
+            reply_markup=markup)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('confirmbc_'))
 def handle_broadcast_confirm(call):
     action = call.data.split('_')[1]
     bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_ID:
+        return
     if action == "no":
         bot.edit_message_text("❌ Broadcast cancelled.", call.message.chat.id, call.message.message_id)
         return
@@ -2064,16 +2293,25 @@ def handle_broadcast_confirm(call):
     if not pending:
         bot.send_message(ADMIN_ID, "❌ Broadcast message not found. Please try again.")
         return
-    broadcast_text = pending['message']
+    kind = pending.get('kind', 'text')
+    body = pending.get('message', '')
+    file_id = pending.get('file_id')
     bot_state_col.delete_one({"_id": "pending_broadcast"})
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("🚀 View Channels", callback_data="channellist_back"))
-    full_message = f"📢 *Message from Admin*\n\n{broadcast_text}"
     bot.edit_message_text("⏳ Broadcast started... sending to all users.",
                           call.message.chat.id, call.message.message_id)
-    run_broadcast_job(full_message, markup, call.message.message_id,
-                      "✅ *Broadcast Complete!*",
-                      label="Broadcast", preview=broadcast_text)
+    if kind == 'text':
+        full_message = f"📢 *Message from Admin*\n\n{body}"
+        run_broadcast_job(full_message, markup, call.message.message_id,
+                          "✅ *Broadcast Complete!*",
+                          label="Broadcast", preview=body)
+    else:
+        full_caption = build_media_caption(body)
+        run_broadcast_job(full_caption, markup, call.message.message_id,
+                          "✅ *Broadcast Complete!*",
+                          label=f"Broadcast ({kind})", preview=body or f"({kind})",
+                          sender=lambda uid, t, m: _send_media_one(uid, kind, file_id, t, m))
 
 # --- SET DESCRIPTION ---
 
