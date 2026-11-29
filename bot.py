@@ -3418,6 +3418,8 @@ if __name__ == '__main__':
             print(f"[Startup] Removed {removed_old} old number-based email records")
     except Exception as e:
         print(f"[Startup] Could not clean old email records: {e}")
+    import ux_features
+    ux_features.install(globals())
     keep_alive()
     scheduler = BackgroundScheduler()
     scheduler.add_job(kick_expired_users, 'interval', minutes=1)
