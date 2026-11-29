@@ -3549,45 +3549,9 @@ def ux_install(ns):
             pass
 
     # ------------------------------------------------------------------
-    # #5  Edit-in-place instead of sending a new message every time
+    # Menus: always send a NEW message (nothing is edited or deleted on taps)
     # ------------------------------------------------------------------
-    _last_cb = {}  # chat_id -> (message_id, timestamp, is_media)
-
-    if hasattr(bot, 'process_new_callback_query'):
-        _orig_pncb = bot.process_new_callback_query
-
-        def _track_callbacks(callbacks):
-            for c in callbacks:
-                try:
-                    m = c.message
-                    if m is not None:
-                        media = bool(getattr(m, 'photo', None) or getattr(m, 'video', None)
-                                     or getattr(m, 'document', None))
-                        _last_cb[m.chat.id] = (m.message_id, time.time(), media)
-                except Exception:
-                    pass
-            return _orig_pncb(callbacks)
-
-        bot.process_new_callback_query = _track_callbacks
-
     def smart_show(chat_id, text, markup=None, parse_mode=None):
-        """If this was triggered by a button tap, edit that message; else send new."""
-        ctx = _last_cb.pop(chat_id, None)
-        if ctx and (time.time() - ctx[1]) < 4:
-            mid, _, media = ctx
-            if not media:
-                try:
-                    bot.edit_message_text(text, chat_id, mid, reply_markup=markup,
-                                          parse_mode=parse_mode)
-                    return
-                except Exception as e:
-                    if 'not modified' in str(e).lower():
-                        return
-            else:
-                try:
-                    bot.delete_message(chat_id, mid)  # e.g. old QR photo
-                except Exception:
-                    pass
         bot.send_message(chat_id, text, reply_markup=markup, parse_mode=parse_mode)
 
     # ------------------------------------------------------------------
