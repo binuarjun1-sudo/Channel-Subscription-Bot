@@ -325,6 +325,30 @@ def get_bonus_percent():
         return int(s["percent"])
     return DEFAULT_BONUS_PERCENT
 
+# --- REFERRAL SHARE BUTTON HELPERS ---
+
+from urllib.parse import quote as _url_quote
+
+DEFAULT_SHARE_MESSAGE = "🎁 Join this bot and get premium channel access! Use my link to start 👆"
+SHARE_MESSAGE_MAX_LEN = 300
+
+def get_share_message():
+    s = bot_state_col.find_one({"_id": "share_message"})
+    if s and s.get("text"):
+        return s["text"]
+    return DEFAULT_SHARE_MESSAGE
+
+def set_share_message(text):
+    bot_state_col.update_one({"_id": "share_message"}, {"$set": {"text": text}}, upsert=True)
+
+def reset_share_message():
+    bot_state_col.delete_one({"_id": "share_message"})
+
+def build_share_url(ref_link):
+    """Telegram share link: opens the contact/chat picker with the referral link, then the custom message."""
+    return ("https://t.me/share/url?url=" + _url_quote(ref_link, safe="")
+            + "&text=" + _url_quote(get_share_message(), safe=""))
+
 # --- USER HELPERS ---
 
 def track_user(user):
@@ -2074,7 +2098,8 @@ def start_handler(message):
             "/unsend — Delete a Recent Broadcast from Users' Chats\n"
             "/pause — Pause Bot & Notify Users\n"
             "/resume — Resume Bot & Notify Users\n"
-            "/emailstats — View Gmail Inbox Stats (read-only)",
+            "/emailstats — View Gmail Inbox Stats (read-only)\n"
+            "/setsharemsg — Edit Referral Share Message",
             parse_mode="Markdown")
     else:
         show_channel_list(message.chat.id)
@@ -2174,6 +2199,42 @@ def save_coin_value(message):
         f"🪙 New value: *1 coin = {new_value} minutes*\n\n"
         f"This applies to all future redemptions immediately!",
         parse_mode="Markdown")
+
+# --- REFERRAL SHARE MESSAGE SETTING ---
+
+@bot.message_handler(commands=['setsharemsg'], func=is_admin)
+def setsharemsg_start(message):
+    msg = bot.send_message(ADMIN_ID,
+        f"📤 Referral Share Message\n\n"
+        f"This text is added after the user's referral link when they tap the Share button.\n\n"
+        f"Current message:\n{get_share_message()}\n\n"
+        f"Send the new message (max {SHARE_MESSAGE_MAX_LEN} characters).\n"
+        f"Send RESET to go back to the default, or /cancel to stop.")
+    bot.register_next_step_handler(msg, save_share_message)
+
+def save_share_message(message):
+    text = _text_or_none(message)
+    if text and text.startswith('/'):
+        bot.send_message(ADMIN_ID, "❌ Cancelled.")
+        return
+    if not text:
+        msg = bot.send_message(ADMIN_ID, "❌ Please send the message as text.")
+        bot.register_next_step_handler(msg, save_share_message)
+        return
+    if text.upper() == "RESET":
+        reset_share_message()
+        bot.send_message(ADMIN_ID, f"✅ Share message reset to default:\n\n{DEFAULT_SHARE_MESSAGE}")
+        return
+    if len(text) > SHARE_MESSAGE_MAX_LEN:
+        msg = bot.send_message(ADMIN_ID,
+            f"❌ Too long ({len(text)} characters). Maximum is {SHARE_MESSAGE_MAX_LEN}. Send a shorter one:")
+        bot.register_next_step_handler(msg, save_share_message)
+        return
+    set_share_message(text)
+    bot.send_message(ADMIN_ID,
+        f"✅ Share message saved!\n\n"
+        f"When a user taps Share, friends will see:\n\n"
+        f"https://t.me/YourBot?start=ref_123456\n{text}")
 
 # --- EARLY-RETURN BONUS SETTING ---
 
@@ -2883,13 +2944,14 @@ def show_referral(call):
     ref_link = f"https://t.me/{bot_username}?start=ref_{user.id}"
     mpc = get_minutes_per_coin()
     markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("📤 Share with Friends", url=build_share_url(ref_link)))
     markup.add(InlineKeyboardButton("🔙 Back to Plans", callback_data=f"backplans_{ch_id}"))
     bot.answer_callback_query(call.id)
     bot.send_message(call.message.chat.id,
         f"🎁 FREE SUBSCRIPTION\n\n"
         f"Your personal referral link:\n{ref_link}\n\n"
         f"📌 How it works:\n"
-        f"→ Share your link with friends\n"
+        f"→ Share your link with friends (tap the Share button below for one-tap sharing)\n"
         f"→ When a new friend opens the bot using your link you earn 1 coin\n"
         f"→ Each friend can only give you 1 coin\n"
         f"→ No purchase needed — anyone can earn!\n\n"
